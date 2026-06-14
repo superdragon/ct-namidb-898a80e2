@@ -1,0 +1,1315 @@
+//! End-to-end tests for write clauses.
+//!
+//! Exercises CREATE / MATCH+CREATE / SET / REMOVE / DELETE / DETACH DELETE
+//! / MERGE-match / MERGE-create against a fresh `WriterSession`. After each
+//! mutation the test snapshots the writer to confirm durability.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use namidb_core::id::{NamespaceId, NodeId};
+use namidb_core::schema::{DataType, LabelDef, PropertyDef, SchemaBuilder};
+use namidb_core::value::Value as CoreValue;
+use namidb_storage::{NamespacePaths, NodeWriteRecord, WriterSession};
+use object_store::memory::InMemory;
+use object_store::ObjectStore;
+
+use namidb_query::cost::StatsCatalog;
+use namidb_query::{
+    execute, execute_write, execute_write_staged, lower, optimize, parse, Params, RuntimeValue,
+};
+
+fn store() -> Arc<dyn ObjectStore> {
+    Arc::new(InMemory::new())
+}
+
+fn paths(name: &str) -> NamespacePaths {
+    NamespacePaths::new("tenants", NamespaceId::new(name).unwrap())
+}
+
+/// Lower + execute a write clause against `writer`, returning the outcome.
+async fn write_q(writer: &mut WriterSession, text: &str) -> namidb_query::WriteOutcome {
+    let plan = lower(&parse(text).unwrap()).unwrap();
+    execute_write(&plan, writer, &Params::new()).await.unwrap()
+}
+
+#[tokio::test]
+async fn create_single_node_persists() {
+    let mut writer = WriterSession::open(store(), paths("w-create-1"))
+        .await
+        .unwrap();
+    let q = parse("CREATE (a:Person {name: 'Ada', age: 36}) RETURN a").unwrap();
+    let plan = lower(&q).unwrap();
+    let outcome = execute_write(&plan, &mut writer, &Params::new())
+        .await
+        .unwrap();
+    assert_eq!(outcome.nodes_created, 1);
+    assert_eq!(outcome.edges_created, 0);
+    assert_eq!(outcome.rows.len(), 1);
+    // Snapshot reads see the new node.
+    let snap = writer.snapshot();
+    let nodes = snap.scan_label("Person").await.unwrap();
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(
+        nodes[0].properties.get("name"),
+        Some(&CoreValue::Str("Ada".into()))
+    );
+}
+
+#[tokio::test]
+async fn create_and_match_multi_label_node() {
+    let mut writer = WriterSession::open(store(), paths("w-multilabel"))
+        .await
+        .unwrap();
+    // CREATE a node carrying two labels.
+    let q = parse("CREATE (a:Person:Admin {name: 'Ada'}) RETURN a").unwrap();
+    let plan = lower(&q).unwrap();
+    let outcome = execute_write(&plan, &mut writer, &Params::new())
+        .await
+        .unwrap();
+    assert_eq!(outcome.nodes_created, 1);
+    // The created node value already carries both labels.
+    match &outcome.rows[0].get("a") {
+        Some(RuntimeValue::Node(n)) => {
+            assert!(n.labels.contains("Person") && n.labels.contains("Admin"));
+        }
+        other => panic!("expected node, got {other:?}"),
+    }
+
+    // Helper: run a read query and return its row count (raw lowering).
+    async fn count(writer: &WriterSession, q_text: &str) -> usize {
+        let snap = writer.snapshot();
+        let plan = lower(&parse(q_text).unwrap()).unwrap();
+        execute(&plan, &snap, &Params::new()).await.unwrap().len()
+    }
+
+    // Visible under each of its labels individually...
+    assert_eq!(count(&writer, "MATCH (n:Person) RETURN n").await, 1);
+    assert_eq!(count(&writer, "MATCH (n:Admin) RETURN n").await, 1);
+    // ...and under the conjunction of both (it carries both).
+    assert_eq!(count(&writer, "MATCH (n:Person:Admin) RETURN n").await, 1);
+    // But NOT under a conjunction that includes a label it lacks.
+    assert_eq!(count(&writer, "MATCH (n:Person:Manager) RETURN n").await, 0);
+
+    // The optimized plan (label_eq cleanup + pushdown) must agree.
+    let snap = writer.snapshot();
+    let catalog = StatsCatalog::from_manifest(&snap.manifest().manifest);
+    let opt = optimize(
+        lower(&parse("MATCH (n:Admin:Person) RETURN n").unwrap()).unwrap(),
+        &catalog,
+    );
+    assert_eq!(execute(&opt, &snap, &Params::new()).await.unwrap().len(), 1);
+
+    // labels(n) returns the full set, sorted (BTreeSet order).
+    let snap = writer.snapshot();
+    let plan = lower(&parse("MATCH (n:Person:Admin) RETURN labels(n) AS ls").unwrap()).unwrap();
+    let rows = execute(&plan, &snap, &Params::new()).await.unwrap();
+    match rows[0].get("ls") {
+        Some(RuntimeValue::List(items)) => {
+            let got: Vec<&str> = items
+                .iter()
+                .map(|v| match v {
+                    RuntimeValue::String(s) => s.as_str(),
+                    _ => panic!("non-string label"),
+                })
+                .collect();
+            assert_eq!(got, vec!["Admin", "Person"]);
+        }
+        other => panic!("labels(n) should be a list, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn set_and_remove_label_mutate_the_set() {
+    let mut writer = WriterSession::open(store(), paths("w-setlabel"))
+        .await
+        .unwrap();
+    write_q(&mut writer, "CREATE (a:Person {name: 'Ada'})").await;
+
+    // SET adds a label (union).
+    let out = write_q(&mut writer, "MATCH (a:Person) SET a:Admin RETURN a").await;
+    assert_eq!(out.labels_set, 1);
+    match out.rows[0].get("a") {
+        Some(RuntimeValue::Node(n)) => {
+            assert!(n.labels.contains("Person") && n.labels.contains("Admin"));
+        }
+        other => panic!("expected node, got {other:?}"),
+    }
+    // The added label is durable: now matchable under :Admin.
+    {
+        let snap = writer.snapshot();
+        let plan = lower(&parse("MATCH (n:Admin) RETURN n").unwrap()).unwrap();
+        assert_eq!(
+            execute(&plan, &snap, &Params::new()).await.unwrap().len(),
+            1
+        );
+    }
+
+    // REMOVE drops a label (difference); the node stays under its remaining one.
+    let out = write_q(&mut writer, "MATCH (a:Admin) REMOVE a:Person RETURN a").await;
+    assert_eq!(out.labels_set, 1);
+    {
+        let snap = writer.snapshot();
+        let admin = lower(&parse("MATCH (n:Admin) RETURN n").unwrap()).unwrap();
+        let person = lower(&parse("MATCH (n:Person) RETURN n").unwrap()).unwrap();
+        assert_eq!(
+            execute(&admin, &snap, &Params::new()).await.unwrap().len(),
+            1
+        );
+        assert_eq!(
+            execute(&person, &snap, &Params::new()).await.unwrap().len(),
+            0,
+            "Person was removed"
+        );
+    }
+}
+
+#[tokio::test]
+async fn property_update_preserves_label_set() {
+    let mut writer = WriterSession::open(store(), paths("w-propkeeplabels"))
+        .await
+        .unwrap();
+    write_q(&mut writer, "CREATE (a:Person:Admin {name: 'Ada'})").await;
+    // A property update must NOT collapse the multi-label node to one label.
+    write_q(&mut writer, "MATCH (a:Person) SET a.age = 36 RETURN a").await;
+    let snap = writer.snapshot();
+    let plan = lower(&parse("MATCH (n:Person:Admin) RETURN n").unwrap()).unwrap();
+    assert_eq!(
+        execute(&plan, &snap, &Params::new()).await.unwrap().len(),
+        1,
+        "both labels must survive a property update"
+    );
+}
+
+#[tokio::test]
+async fn merge_multi_label_matches_or_creates() {
+    let mut writer = WriterSession::open(store(), paths("w-mergeml"))
+        .await
+        .unwrap();
+    // First MERGE creates the :Person:Admin node.
+    let out = write_q(&mut writer, "MERGE (a:Person:Admin {name: 'Ada'}) RETURN a").await;
+    assert_eq!(out.nodes_created, 1);
+    match out.rows[0].get("a") {
+        Some(RuntimeValue::Node(n)) => {
+            assert!(n.labels.contains("Person") && n.labels.contains("Admin"));
+        }
+        other => panic!("expected node, got {other:?}"),
+    }
+    // Second MERGE with the same labels + props matches it — no new node.
+    let out = write_q(&mut writer, "MERGE (a:Person:Admin {name: 'Ada'}) RETURN a").await;
+    assert_eq!(out.nodes_created, 0, "existing :Person:Admin must match");
+
+    // A node carrying only :Person must NOT satisfy MERGE (:Person:Admin): the
+    // conjunction requires :Admin too, so MERGE creates a fresh node.
+    write_q(&mut writer, "CREATE (b:Person {name: 'Bob'})").await;
+    let out = write_q(&mut writer, "MERGE (c:Person:Admin {name: 'Bob'}) RETURN c").await;
+    assert_eq!(
+        out.nodes_created, 1,
+        "Person-only node lacks :Admin, so MERGE must create"
+    );
+}
+
+#[tokio::test]
+async fn multi_label_expand_target_is_conjunctive() {
+    let mut writer = WriterSession::open(store(), paths("w-ml-expand"))
+        .await
+        .unwrap();
+    // h1 -> p1(:Person:Admin); h2 -> p2(:Person only).
+    write_q(
+        &mut writer,
+        "CREATE (h:Hub {k: 1})-[:R]->(p1:Person:Admin {n: 'a'})",
+    )
+    .await;
+    write_q(
+        &mut writer,
+        "CREATE (h:Hub {k: 2})-[:R]->(p2:Person {n: 'b'})",
+    )
+    .await;
+    let snap = writer.snapshot();
+
+    // Non-OPTIONAL multi-label target: only the :Person:Admin neighbour matches.
+    let plan = lower(&parse("MATCH (h:Hub)-[:R]->(b:Person:Admin) RETURN b").unwrap()).unwrap();
+    assert_eq!(
+        execute(&plan, &snap, &Params::new()).await.unwrap().len(),
+        1,
+        "only the :Person:Admin neighbour matches"
+    );
+
+    // OPTIONAL with a multi-label target: both hubs survive. h1 binds its
+    // :Person:Admin neighbour; h2 yields b=NULL because its only neighbour
+    // lacks :Admin (the Expand enforces the full label set, so a partial-label
+    // neighbour is a non-match, not a wrong match).
+    let plan = lower(
+        &parse("MATCH (h:Hub) OPTIONAL MATCH (h)-[:R]->(b:Person:Admin) RETURN h.k AS k, b")
+            .unwrap(),
+    )
+    .unwrap();
+    let rows = execute(&plan, &snap, &Params::new()).await.unwrap();
+    assert_eq!(rows.len(), 2, "both hubs preserved by OPTIONAL");
+    let (mut bound, mut nulls) = (0, 0);
+    for r in &rows {
+        match r.get("b") {
+            Some(RuntimeValue::Node(_)) => bound += 1,
+            Some(RuntimeValue::Null) | None => nulls += 1,
+            other => panic!("unexpected b: {other:?}"),
+        }
+    }
+    assert_eq!(bound, 1, "h1's :Person:Admin neighbour binds");
+    assert_eq!(
+        nulls, 1,
+        "h2's :Person-only neighbour is a non-match -> NULL"
+    );
+}
+
+#[tokio::test]
+async fn match_then_create_relationship() {
+    let mut writer = WriterSession::open(store(), paths("w-match-create"))
+        .await
+        .unwrap();
+    // Seed two persons via the storage API for determinism.
+    let alice = NodeId::new();
+    let bob = NodeId::new();
+    let mut p_alice = BTreeMap::new();
+    p_alice.insert("name".into(), CoreValue::Str("Alice".into()));
+    let mut p_bob = BTreeMap::new();
+    p_bob.insert("name".into(), CoreValue::Str("Bob".into()));
+    writer
+        .upsert_node(
+            "Person",
+            alice,
+            &NodeWriteRecord {
+                properties: p_alice,
+                schema_version: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    writer
+        .upsert_node(
+            "Person",
+            bob,
+            &NodeWriteRecord {
+                properties: p_bob,
+                schema_version: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    writer.commit_batch().await.unwrap();
+
+    let q = parse(
+        "MATCH (a:Person {_id: $aid}), (b:Person {_id: $bid}) \
+ CREATE (a)-[r:KNOWS]->(b) RETURN r",
+    )
+    .unwrap();
+    let plan = lower(&q).unwrap();
+    let mut params = Params::new();
+    params.insert("aid".into(), RuntimeValue::String(alice.to_string()));
+    params.insert("bid".into(), RuntimeValue::String(bob.to_string()));
+    let outcome = execute_write(&plan, &mut writer, &params).await.unwrap();
+    assert_eq!(outcome.edges_created, 1);
+    let snap = writer.snapshot();
+    let edges = snap.out_edges("KNOWS", alice).await.unwrap();
+    assert_eq!(edges.edges.len(), 1);
+    assert_eq!(edges.edges[0].dst, bob);
+}
+
+#[tokio::test]
+async fn two_match_clauses_then_create_relationship() {
+    // Regression: two separate MATCH clauses must propagate both
+    // bindings to CREATE. Previously `combine` discarded the prior
+    // plan, so only the second MATCH's binding survived and CREATE
+    // failed to resolve the first endpoint.
+    let mut writer = WriterSession::open(store(), paths("w-two-match-create"))
+        .await
+        .unwrap();
+    let alice = NodeId::new();
+    let bob = NodeId::new();
+    let mut p_alice = BTreeMap::new();
+    p_alice.insert("name".into(), CoreValue::Str("Alice".into()));
+    let mut p_bob = BTreeMap::new();
+    p_bob.insert("name".into(), CoreValue::Str("Bob".into()));
+    writer
+        .upsert_node(
+            "Person",
+            alice,
+            &NodeWriteRecord {
+                properties: p_alice,
+                schema_version: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    writer
+        .upsert_node(
+            "Person",
+            bob,
+            &NodeWriteRecord {
+                properties: p_bob,
+                schema_version: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    writer.commit_batch().await.unwrap();
+
+    let q = parse(
+        "MATCH (a:Person {_id: $aid}) \
+ MATCH (b:Person {_id: $bid}) \
+ CREATE (a)-[r:KNOWS]->(b) RETURN r",
+    )
+    .unwrap();
+    let plan = lower(&q).unwrap();
+    let mut params = Params::new();
+    params.insert("aid".into(), RuntimeValue::String(alice.to_string()));
+    params.insert("bid".into(), RuntimeValue::String(bob.to_string()));
+    let outcome = execute_write(&plan, &mut writer, &params).await.unwrap();
+    assert_eq!(outcome.edges_created, 1);
+    let snap = writer.snapshot();
+    let edges = snap.out_edges("KNOWS", alice).await.unwrap();
+    assert_eq!(edges.edges.len(), 1);
+    assert_eq!(edges.edges[0].dst, bob);
+}
+
+#[tokio::test]
+async fn set_property_round_trips() {
+    let mut writer = WriterSession::open(store(), paths("w-set")).await.unwrap();
+    let alice = NodeId::new();
+    let mut p = BTreeMap::new();
+    p.insert("name".into(), CoreValue::Str("Alice".into()));
+    p.insert("age".into(), CoreValue::I64(30));
+    writer
+        .upsert_node(
+            "Person",
+            alice,
+            &NodeWriteRecord {
+                properties: p,
+                schema_version: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    writer.commit_batch().await.unwrap();
+
+    let q = parse("MATCH (a:Person {_id: $aid}) SET a.age = 31").unwrap();
+    let plan = lower(&q).unwrap();
+    let mut params = Params::new();
+    params.insert("aid".into(), RuntimeValue::String(alice.to_string()));
+    let outcome = execute_write(&plan, &mut writer, &params).await.unwrap();
+    assert_eq!(outcome.properties_set, 1);
+
+    let snap = writer.snapshot();
+    let v = snap.lookup_node("Person", alice).await.unwrap().unwrap();
+    assert_eq!(v.properties.get("age"), Some(&CoreValue::I64(31)));
+    assert_eq!(
+        v.properties.get("name"),
+        Some(&CoreValue::Str("Alice".into()))
+    );
+}
+
+#[tokio::test]
+async fn remove_property() {
+    let mut writer = WriterSession::open(store(), paths("w-remove"))
+        .await
+        .unwrap();
+    let alice = NodeId::new();
+    let mut p = BTreeMap::new();
+    p.insert("name".into(), CoreValue::Str("Alice".into()));
+    p.insert("age".into(), CoreValue::I64(30));
+    writer
+        .upsert_node(
+            "Person",
+            alice,
+            &NodeWriteRecord {
+                properties: p,
+                schema_version: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    writer.commit_batch().await.unwrap();
+
+    let q = parse("MATCH (a:Person {_id: $aid}) REMOVE a.age").unwrap();
+    let plan = lower(&q).unwrap();
+    let mut params = Params::new();
+    params.insert("aid".into(), RuntimeValue::String(alice.to_string()));
+    let _outcome = execute_write(&plan, &mut writer, &params).await.unwrap();
+
+    let snap = writer.snapshot();
+    let v = snap.lookup_node("Person", alice).await.unwrap().unwrap();
+    assert!(!v.properties.contains_key("age"));
+    assert_eq!(
+        v.properties.get("name"),
+        Some(&CoreValue::Str("Alice".into()))
+    );
+}
+
+#[tokio::test]
+async fn detach_delete_removes_node_and_edges() {
+    let mut writer = WriterSession::open(store(), paths("w-detach"))
+        .await
+        .unwrap();
+    let alice = NodeId::new();
+    let bob = NodeId::new();
+    writer
+        .upsert_node(
+            "Person",
+            alice,
+            &NodeWriteRecord {
+                properties: BTreeMap::new(),
+                schema_version: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    writer
+        .upsert_node(
+            "Person",
+            bob,
+            &NodeWriteRecord {
+                properties: BTreeMap::new(),
+                schema_version: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    writer
+        .upsert_edge(
+            "KNOWS",
+            alice,
+            bob,
+            &namidb_storage::EdgeWriteRecord {
+                properties: BTreeMap::new(),
+                schema_version: 1,
+            },
+        )
+        .unwrap();
+    writer.commit_batch().await.unwrap();
+
+    let q = parse("MATCH (a:Person {_id: $aid}) DETACH DELETE a").unwrap();
+    let plan = lower(&q).unwrap();
+    let mut params = Params::new();
+    params.insert("aid".into(), RuntimeValue::String(alice.to_string()));
+    let outcome = execute_write(&plan, &mut writer, &params).await.unwrap();
+    assert_eq!(outcome.nodes_deleted, 1);
+    assert!(outcome.edges_deleted >= 1);
+
+    let snap = writer.snapshot();
+    assert!(snap.lookup_node("Person", alice).await.unwrap().is_none());
+    let edges = snap.out_edges("KNOWS", alice).await.unwrap();
+    assert_eq!(edges.edges.len(), 0);
+}
+
+#[tokio::test]
+async fn merge_match_path_runs_on_match_sets() {
+    let mut writer = WriterSession::open(store(), paths("w-merge-match"))
+        .await
+        .unwrap();
+    let alice = NodeId::new();
+    let mut p = BTreeMap::new();
+    p.insert("externalId".into(), CoreValue::I64(42));
+    p.insert("seen".into(), CoreValue::I64(1));
+    writer
+        .upsert_node(
+            "Person",
+            alice,
+            &NodeWriteRecord {
+                properties: p,
+                schema_version: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    writer.commit_batch().await.unwrap();
+
+    let q = parse(
+        "MERGE (a:Person {externalId: 42}) \
+ ON MATCH SET a.seen = 2",
+    )
+    .unwrap();
+    let plan = lower(&q).unwrap();
+    let outcome = execute_write(&plan, &mut writer, &Params::new())
+        .await
+        .unwrap();
+    assert_eq!(outcome.nodes_created, 0);
+    assert_eq!(outcome.properties_set, 1);
+
+    let snap = writer.snapshot();
+    let v = snap.lookup_node("Person", alice).await.unwrap().unwrap();
+    assert_eq!(v.properties.get("seen"), Some(&CoreValue::I64(2)));
+}
+
+#[tokio::test]
+async fn merge_create_path_creates_and_runs_on_create_sets() {
+    let mut writer = WriterSession::open(store(), paths("w-merge-create"))
+        .await
+        .unwrap();
+
+    let q = parse(
+        "MERGE (a:Person {externalId: 7}) \
+ ON CREATE SET a.firstSeen = 1",
+    )
+    .unwrap();
+    let plan = lower(&q).unwrap();
+    let outcome = execute_write(&plan, &mut writer, &Params::new())
+        .await
+        .unwrap();
+    assert_eq!(outcome.nodes_created, 1);
+    // properties_set counts the ON CREATE SET application.
+    assert_eq!(outcome.properties_set, 1);
+
+    let snap = writer.snapshot();
+    let nodes = snap.scan_label("Person").await.unwrap();
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(
+        nodes[0].properties.get("externalId"),
+        Some(&CoreValue::I64(7))
+    );
+    assert_eq!(
+        nodes[0].properties.get("firstSeen"),
+        Some(&CoreValue::I64(1))
+    );
+}
+
+#[tokio::test]
+async fn id_property_is_user_owned_after_reservation_lifted() {
+    // Regression for Bug #1: `id` used to be reserved as the internal
+    // NodeId sigil; after the rename to `_id`, `id` is just another
+    // user property. `CREATE (n:Foo {_id: $uuid, id: 'external-42'})`
+    // must persist `id` and a later `MATCH (n) WHERE n.id = 'external-42'`
+    // should find that node by user property.
+    let mut writer = WriterSession::open(store(), paths("w-id-prop"))
+        .await
+        .unwrap();
+    let nid = NodeId::new();
+    let q = parse("CREATE (n:Foo {_id: $nid, id: 'external-42', name: 'Ada'}) RETURN n").unwrap();
+    let plan = lower(&q).unwrap();
+    let mut params = Params::new();
+    params.insert("nid".into(), RuntimeValue::String(nid.to_string()));
+    let outcome = execute_write(&plan, &mut writer, &params).await.unwrap();
+    assert_eq!(outcome.nodes_created, 1);
+
+    // Snapshot must show `id` as a real property, while the storage
+    // NodeId equals the `_id` we passed in.
+    let snap = writer.snapshot();
+    let stored = snap
+        .lookup_node("Foo", nid)
+        .await
+        .unwrap()
+        .expect("Foo present");
+    assert_eq!(
+        stored.properties.get("id"),
+        Some(&CoreValue::Str("external-42".into())),
+        "id must be persisted as a user property",
+    );
+    assert!(
+        !stored.properties.contains_key("_id"),
+        "_id must NOT leak into the property map",
+    );
+
+    // Read-side: `n._id` should surface the internal NodeId and
+    // `n.id` the user value.
+    let read_q = parse("MATCH (n:Foo {_id: $nid}) RETURN n._id AS nid, n.id AS biz_id").unwrap();
+    let read_plan = lower(&read_q).unwrap();
+    let outcome = execute_write(&read_plan, &mut writer, &params)
+        .await
+        .unwrap();
+    assert_eq!(outcome.rows.len(), 1);
+    match outcome.rows[0].get("nid") {
+        Some(RuntimeValue::String(s)) => assert_eq!(s, &nid.to_string()),
+        other => panic!("unexpected nid: {:?}", other),
+    }
+    match outcome.rows[0].get("biz_id") {
+        Some(RuntimeValue::String(s)) => assert_eq!(s, "external-42"),
+        other => panic!("unexpected biz_id: {:?}", other),
+    }
+}
+
+#[tokio::test]
+async fn merge_with_relationship_creates_then_matches_idempotently() {
+    // Regression: MERGE (a)-[r:R]->(b) was lowering to [Node, Node, Rel]
+    // but `find_merge_matches` reads pattern positionally as
+    // [Node head, Rel, Node tail]. After the lower_merge reorder, this
+    // round-trips: first execution creates both nodes + the edge, second
+    // execution finds them and is a no-op.
+    let mut writer = WriterSession::open(store(), paths("w-merge-rel"))
+        .await
+        .unwrap();
+
+    let q = parse(
+        "MERGE (a:Person {externalId: 1})-[r:KNOWS]->(b:Person {externalId: 2}) \
+ RETURN a, b",
+    )
+    .unwrap();
+    let plan = lower(&q).unwrap();
+
+    // First run: create path. Two nodes + one edge.
+    let outcome = execute_write(&plan, &mut writer, &Params::new())
+        .await
+        .unwrap();
+    assert_eq!(outcome.nodes_created, 2);
+    assert_eq!(outcome.edges_created, 1);
+    let snap = writer.snapshot();
+    let people = snap.scan_label("Person").await.unwrap();
+    assert_eq!(people.len(), 2);
+    let alice = people
+        .iter()
+        .find(|n| n.properties.get("externalId") == Some(&CoreValue::I64(1)))
+        .expect("alice present")
+        .id;
+    let bob = people
+        .iter()
+        .find(|n| n.properties.get("externalId") == Some(&CoreValue::I64(2)))
+        .expect("bob present")
+        .id;
+    let edges = snap.out_edges("KNOWS", alice).await.unwrap();
+    assert_eq!(edges.edges.len(), 1);
+    assert_eq!(edges.edges[0].dst, bob);
+
+    // Second run: match path must find the existing triple and not
+    // create duplicates.
+    let outcome2 = execute_write(&plan, &mut writer, &Params::new())
+        .await
+        .unwrap();
+    assert_eq!(outcome2.nodes_created, 0, "MERGE must not duplicate nodes");
+    assert_eq!(outcome2.edges_created, 0, "MERGE must not duplicate edges");
+}
+
+#[tokio::test]
+async fn create_chain_node_rel_node() {
+    let mut writer = WriterSession::open(store(), paths("w-chain"))
+        .await
+        .unwrap();
+    let q = parse(
+        "CREATE (a:Person {name: 'Ada'})-[r:KNOWS {weight: 5}]->(b:Person {name: 'Lin'}) \
+ RETURN a.name AS aname, b.name AS bname",
+    )
+    .unwrap();
+    let plan = lower(&q).unwrap();
+    let outcome = execute_write(&plan, &mut writer, &Params::new())
+        .await
+        .unwrap();
+    assert_eq!(outcome.nodes_created, 2);
+    assert_eq!(outcome.edges_created, 1);
+    assert_eq!(outcome.rows.len(), 1);
+    match outcome.rows[0].get("aname") {
+        Some(RuntimeValue::String(s)) => assert_eq!(s, "Ada"),
+        other => panic!("unexpected: {:?}", other),
+    }
+    match outcome.rows[0].get("bname") {
+        Some(RuntimeValue::String(s)) => assert_eq!(s, "Lin"),
+        other => panic!("unexpected: {:?}", other),
+    }
+}
+
+#[tokio::test]
+async fn create_node_with_vector_literal_persists_as_corevalue_vec() {
+    // The whole point of `vector()` is to land as `CoreValue::Vec` on
+    // disk — verify the property survives the writer round-trip and
+    // is visible to a snapshot read.
+    let mut writer = WriterSession::open(store(), paths("w-create-vector"))
+        .await
+        .unwrap();
+    let q = parse("CREATE (d:Doc {title: 'embedding-1', emb: vector([0.1, 0.2, 0.3])}) RETURN d")
+        .unwrap();
+    let plan = lower(&q).unwrap();
+    let outcome = execute_write(&plan, &mut writer, &Params::new())
+        .await
+        .unwrap();
+    assert_eq!(outcome.nodes_created, 1);
+
+    let snap = writer.snapshot();
+    let nodes = snap.scan_label("Doc").await.unwrap();
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(
+        nodes[0].properties.get("emb"),
+        Some(&CoreValue::Vec(vec![0.1_f32, 0.2_f32, 0.3_f32])),
+        "expected emb to round-trip as CoreValue::Vec"
+    );
+    assert_eq!(
+        nodes[0].properties.get("title"),
+        Some(&CoreValue::Str("embedding-1".into()))
+    );
+}
+
+#[tokio::test]
+async fn create_node_with_vector_from_list_parameter() {
+    // Embeddings normally arrive as a `$param` — exercise the path
+    // where `vector()` consumes a `List` value passed through `Params`.
+    let mut writer = WriterSession::open(store(), paths("w-vector-param"))
+        .await
+        .unwrap();
+    let q = parse("CREATE (d:Doc {emb: vector($v)}) RETURN d").unwrap();
+    let plan = lower(&q).unwrap();
+    let mut params = Params::new();
+    params.insert(
+        "v".into(),
+        RuntimeValue::List(vec![
+            RuntimeValue::Float(1.5),
+            RuntimeValue::Integer(2),
+            RuntimeValue::Float(-3.25),
+        ]),
+    );
+    let outcome = execute_write(&plan, &mut writer, &params).await.unwrap();
+    assert_eq!(outcome.nodes_created, 1);
+
+    let snap = writer.snapshot();
+    let nodes = snap.scan_label("Doc").await.unwrap();
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(
+        nodes[0].properties.get("emb"),
+        Some(&CoreValue::Vec(vec![1.5_f32, 2.0_f32, -3.25_f32])),
+        "integer elements must be coerced to f32 alongside floats"
+    );
+}
+
+#[tokio::test]
+async fn merge_multi_hop_creates_then_matches_idempotently() {
+    // B2: MERGE with two hops — three nodes, two edges. On the first
+    // execution the whole path is created; on the second the same path
+    // is matched and no duplicates are produced.
+    let mut writer = WriterSession::open(store(), paths("w-merge-multi-hop"))
+        .await
+        .unwrap();
+
+    let q = parse(
+        "MERGE (a:Person {externalId: 1})-[r1:KNOWS]->(b:Person {externalId: 2})\
+         -[r2:KNOWS]->(c:Person {externalId: 3}) \
+         RETURN a, b, c",
+    )
+    .unwrap();
+    let plan = lower(&q).unwrap();
+
+    let outcome = execute_write(&plan, &mut writer, &Params::new())
+        .await
+        .unwrap();
+    assert_eq!(outcome.nodes_created, 3, "expected three Persons created");
+    assert_eq!(outcome.edges_created, 2, "expected two KNOWS edges");
+
+    // Second run on the same writer must be a pure match — no creates.
+    let outcome2 = execute_write(&plan, &mut writer, &Params::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome2.nodes_created, 0,
+        "MERGE must not duplicate nodes on rerun"
+    );
+    assert_eq!(
+        outcome2.edges_created, 0,
+        "MERGE must not duplicate edges on rerun"
+    );
+}
+
+#[tokio::test]
+async fn bare_list_literal_now_persists_as_list() {
+    // Previously bare `[v, ...]` literals failed with
+    // "only scalars are storable in v0" because the writer rejected
+    // `RuntimeValue::List`. With Value::List landing in core and
+    // round-tripping through __overflow_json, bare lists now persist
+    // and re-decode as the same shape.
+    let mut writer = WriterSession::open(store(), paths("w-bare-list"))
+        .await
+        .unwrap();
+    let q = parse("CREATE (d:Doc {emb: [0.1, 0.2, 0.3]}) RETURN d.emb AS emb").unwrap();
+    let plan = lower(&q).unwrap();
+    let outcome = execute_write(&plan, &mut writer, &Params::new())
+        .await
+        .unwrap();
+    assert_eq!(outcome.nodes_created, 1);
+    match outcome.rows[0].get("emb") {
+        Some(RuntimeValue::List(items)) => {
+            assert_eq!(items.len(), 3);
+            assert!(matches!(
+                &items[0],
+                RuntimeValue::Float(_) | RuntimeValue::Integer(_)
+            ));
+        }
+        other => panic!("expected list, got {:?}", other),
+    }
+}
+
+#[tokio::test]
+async fn create_node_with_list_property_round_trips() {
+    let mut writer = WriterSession::open(store(), paths("w-create-list"))
+        .await
+        .unwrap();
+    // No SchemaBuilder run; `tags` falls into __overflow_json on the
+    // storage side. The new Value::List variant survives the JSON
+    // round-trip and re-materialises as RuntimeValue::List.
+    let q = parse(
+        "CREATE (a:Person {name: 'Ada', tags: ['rust', 'ssh']}) \
+         RETURN a.tags AS tags",
+    )
+    .unwrap();
+    let plan = lower(&q).unwrap();
+    let outcome = execute_write(&plan, &mut writer, &Params::new())
+        .await
+        .unwrap();
+    assert_eq!(outcome.nodes_created, 1);
+    match outcome.rows[0].get("tags") {
+        Some(RuntimeValue::List(items)) => {
+            assert_eq!(items.len(), 2);
+            assert!(
+                matches!(&items[0], RuntimeValue::String(s) if s == "rust"),
+                "got {:?}",
+                items[0]
+            );
+        }
+        other => panic!("expected list, got {:?}", other),
+    }
+
+    // Snapshot read goes through the overflow JSON column and must
+    // give back the same list shape.
+    let snap = writer.snapshot();
+    let nodes = snap.scan_label("Person").await.unwrap();
+    assert_eq!(nodes.len(), 1);
+    match nodes[0].properties.get("tags") {
+        Some(CoreValue::List(items)) => {
+            assert_eq!(items.len(), 2);
+            assert!(matches!(&items[0], CoreValue::Str(s) if s == "rust"));
+        }
+        other => panic!("expected list, got {:?}", other),
+    }
+}
+
+#[tokio::test]
+async fn create_node_with_map_property_round_trips() {
+    let mut writer = WriterSession::open(store(), paths("w-create-map"))
+        .await
+        .unwrap();
+    let q = parse(
+        "CREATE (a:Doc {title: 'Hello', meta: {source: 'cli', version: 3}}) \
+         RETURN a.meta AS meta",
+    )
+    .unwrap();
+    let plan = lower(&q).unwrap();
+    let outcome = execute_write(&plan, &mut writer, &Params::new())
+        .await
+        .unwrap();
+    assert_eq!(outcome.nodes_created, 1);
+    match outcome.rows[0].get("meta") {
+        Some(RuntimeValue::Map(m)) => {
+            assert!(matches!(m.get("source"), Some(RuntimeValue::String(s)) if s == "cli"));
+            assert!(matches!(m.get("version"), Some(RuntimeValue::Integer(3))));
+        }
+        other => panic!("expected map, got {:?}", other),
+    }
+
+    let snap = writer.snapshot();
+    let nodes = snap.scan_label("Doc").await.unwrap();
+    assert_eq!(nodes.len(), 1);
+    match nodes[0].properties.get("meta") {
+        Some(CoreValue::Map(m)) => {
+            assert!(matches!(m.get("source"), Some(CoreValue::Str(s)) if s == "cli"));
+        }
+        other => panic!("expected map, got {:?}", other),
+    }
+}
+
+#[tokio::test]
+async fn merge_pattern_property_reads_outer_row_binding() {
+    // UNWIND introduces a row-local alias that the MERGE pattern's
+    // properties expression should read against the current outer row.
+    // Without that wiring the match-or-create decision falls through
+    // and the writer ends up creating one node per call to MERGE.
+    let mut writer = WriterSession::open(store(), paths("w-merge-outer-row"))
+        .await
+        .unwrap();
+    // Seed an existing Ada so the first iteration must MATCH, not CREATE.
+    let setup = parse("CREATE (a:Person {name: 'Ada', age: 36}) RETURN a").unwrap();
+    let plan = lower(&setup).unwrap();
+    execute_write(&plan, &mut writer, &Params::new())
+        .await
+        .unwrap();
+
+    let q = parse(
+        "UNWIND ['Ada', 'Bob'] AS who \
+         MERGE (a:Person {name: who}) \
+         RETURN a.name AS name ORDER BY name",
+    )
+    .unwrap();
+    let plan = lower(&q).unwrap();
+    let outcome = execute_write(&plan, &mut writer, &Params::new())
+        .await
+        .unwrap();
+
+    // Ada already existed, so MERGE should match it. Bob is new, so
+    // MERGE creates exactly one node.
+    assert_eq!(outcome.nodes_created, 1);
+    let names: Vec<&str> = outcome
+        .rows
+        .iter()
+        .map(|r| match r.get("name") {
+            Some(RuntimeValue::String(s)) => s.as_str(),
+            other => panic!("unexpected: {:?}", other),
+        })
+        .collect();
+    assert_eq!(names, vec!["Ada", "Bob"]);
+
+    // Rerunning the same query must be idempotent.
+    let outcome2 = execute_write(&plan, &mut writer, &Params::new())
+        .await
+        .unwrap();
+    assert_eq!(outcome2.nodes_created, 0);
+    let snap = writer.snapshot();
+    let nodes = snap.scan_label("Person").await.unwrap();
+    assert_eq!(nodes.len(), 2);
+}
+
+#[tokio::test]
+async fn merge_rel_over_matched_nodes_is_idempotent() {
+    // MATCH (a), MATCH (b), MERGE (a)-[r:KNOWS]->(b). The MERGE needs
+    // to see the matched a and b on the outer row and decide whether
+    // to create the edge or reuse it.
+    let mut writer = WriterSession::open(store(), paths("w-merge-rel-over-match"))
+        .await
+        .unwrap();
+    let setup = parse(
+        "CREATE (a:Person {name: 'Ada'}), (b:Person {name: 'Bob'}) \
+         RETURN a, b",
+    )
+    .unwrap();
+    let plan = lower(&setup).unwrap();
+    execute_write(&plan, &mut writer, &Params::new())
+        .await
+        .unwrap();
+
+    let q = parse(
+        "MATCH (a:Person {name: 'Ada'}), (b:Person {name: 'Bob'}) \
+         MERGE (a)-[r:KNOWS]->(b) \
+         RETURN r",
+    )
+    .unwrap();
+    let plan = lower(&q).unwrap();
+    let outcome1 = execute_write(&plan, &mut writer, &Params::new())
+        .await
+        .unwrap();
+    assert_eq!(outcome1.nodes_created, 0);
+    assert_eq!(outcome1.edges_created, 1);
+
+    // Rerun: edge already exists, MERGE must reuse it.
+    let outcome2 = execute_write(&plan, &mut writer, &Params::new())
+        .await
+        .unwrap();
+    assert_eq!(outcome2.nodes_created, 0);
+    assert_eq!(
+        outcome2.edges_created, 0,
+        "second MERGE should not duplicate the edge"
+    );
+}
+
+// ─────────────────── RFC-026: read-your-own-writes ───────────────────
+
+#[tokio::test]
+async fn create_then_match_in_one_statement_reads_own_write() {
+    // RFC-026 example 1: a MATCH that follows a CREATE in the same
+    // statement must see the just-created node. Before read-your-own-
+    // writes this returned zero rows.
+    let mut writer = WriterSession::open(store(), paths("w-ryow-create-match"))
+        .await
+        .unwrap();
+    let q = parse(
+        "CREATE (a:Person {name: 'Ada'}) \
+         WITH a \
+         MATCH (p:Person {name: 'Ada'}) \
+         RETURN p",
+    )
+    .unwrap();
+    let plan = lower(&q).unwrap();
+    let outcome = execute_write(&plan, &mut writer, &Params::new())
+        .await
+        .unwrap();
+    assert_eq!(outcome.nodes_created, 1);
+    assert_eq!(
+        outcome.rows.len(),
+        1,
+        "the MATCH must see the node staged by the CREATE in the same statement"
+    );
+    match outcome.rows[0].get("p") {
+        Some(RuntimeValue::Node(n)) => {
+            assert_eq!(
+                n.properties.get("name"),
+                Some(&RuntimeValue::String("Ada".into()))
+            );
+        }
+        other => panic!("expected node p, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn staged_edge_is_traversable_via_overlay_snapshot() {
+    // RFC-026 edge overlay at the query boundary: an edge staged by a write
+    // (not yet committed) is traversable by a MATCH run against the writer's
+    // overlay snapshot — the same path the Bolt transaction handler uses for
+    // an in-tx read — while a plain committed snapshot does not see it. The
+    // intra-statement `CREATE ... WITH ... MATCH (expand)` form would need the
+    // executor to run a read pipeline above a write in one statement, which is
+    // a separate, not-yet-supported capability for nodes or edges (RFC-026
+    // follow-up), so this exercises the staged-then-traverse path instead.
+    let mut writer = WriterSession::open(store(), paths("w-ryow-edge-overlay"))
+        .await
+        .unwrap();
+
+    // Stage two persons and a KNOWS edge between them; do NOT commit
+    // (`execute_write_staged` leaves the batch pending, unlike the
+    // auto-committing `execute_write`).
+    let create =
+        lower(&parse("CREATE (a:Person {name: 'Ada'})-[:KNOWS]->(b:Person {name: 'Bo'})").unwrap())
+            .unwrap();
+    let outcome = execute_write_staged(&create, &mut writer, &Params::new())
+        .await
+        .unwrap();
+    assert_eq!(outcome.edges_created, 1);
+
+    let match_plan =
+        lower(&parse("MATCH (:Person {name: 'Ada'})-[:KNOWS]->(x) RETURN x.name AS name").unwrap())
+            .unwrap();
+
+    // Committed snapshot: the staged edge (and its endpoints) are invisible.
+    let committed = writer.snapshot();
+    let rows = execute(&match_plan, &committed, &Params::new())
+        .await
+        .unwrap();
+    assert!(
+        rows.is_empty(),
+        "a plain committed snapshot must not see the staged edge, got {rows:?}"
+    );
+    drop(committed);
+
+    // Overlay snapshot: the staged edge is traversable end-to-end.
+    let overlay = writer.overlay_snapshot();
+    let rows = execute(&match_plan, &overlay, &Params::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        rows.len(),
+        1,
+        "the overlay snapshot must surface the staged edge"
+    );
+    assert_eq!(
+        rows[0].get("name"),
+        Some(&RuntimeValue::String("Bo".into()))
+    );
+}
+
+#[tokio::test]
+async fn merge_after_create_in_one_statement_does_not_duplicate() {
+    // RFC-026 example 2: MERGE's match phase must see a node the same
+    // statement just created, so it matches instead of creating a
+    // duplicate.
+    let mut writer = WriterSession::open(store(), paths("w-ryow-merge-create"))
+        .await
+        .unwrap();
+    let q = parse(
+        "CREATE (a:Person {name: 'Ada'}) \
+         MERGE (b:Person {name: 'Ada'}) \
+         RETURN b",
+    )
+    .unwrap();
+    let plan = lower(&q).unwrap();
+    let outcome = execute_write(&plan, &mut writer, &Params::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome.nodes_created, 1,
+        "MERGE must match the staged CREATE, not create a second node"
+    );
+
+    // Exactly one Person is durable after commit.
+    let snap = writer.snapshot();
+    assert_eq!(snap.scan_label("Person").await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn intra_batch_duplicate_unique_value_is_rejected() {
+    // RFC-026: the unique-constraint check reads the overlay, so two
+    // creates of the same unique value in one uncommitted statement are
+    // caught — the second now sees the first.
+    let mut writer = WriterSession::open(store(), paths("w-ryow-unique"))
+        .await
+        .unwrap();
+    let schema = SchemaBuilder::new()
+        .label(LabelDef {
+            name: "Account".into(),
+            properties: vec![PropertyDef::new("email", DataType::Utf8, false)
+                .unwrap()
+                .with_unique(true)],
+        })
+        .unwrap()
+        .build();
+    // Seed one committed Account so the flush is non-empty and persists the
+    // unique schema into the manifest (an empty flush is a no-op).
+    write_q(&mut writer, "CREATE (:Account {email: 'seed@x.com'})").await;
+    writer.flush(schema).await.unwrap();
+
+    let q =
+        parse("CREATE (:Account {email: 'dup@x.com'}), (:Account {email: 'dup@x.com'})").unwrap();
+    let plan = lower(&q).unwrap();
+    let err = execute_write(&plan, &mut writer, &Params::new())
+        .await
+        .expect_err("duplicate unique value in one batch must be rejected");
+    let msg = format!("{err:?}");
+    assert!(
+        msg.contains("unique"),
+        "expected a unique-constraint error, got: {msg}"
+    );
+
+    // The failed statement discarded its batch: only the seed remains.
+    let snap = writer.snapshot();
+    assert_eq!(snap.scan_label("Account").await.unwrap().len(), 1);
+}
+
+/// Schema with a single integer unique property.
+fn int_unique_schema() -> namidb_core::schema::Schema {
+    SchemaBuilder::new()
+        .label(LabelDef {
+            name: "Account".into(),
+            properties: vec![PropertyDef::new("account_no", DataType::Int64, false)
+                .unwrap()
+                .with_unique(true)],
+        })
+        .unwrap()
+        .build()
+}
+
+#[tokio::test]
+async fn nonstring_unique_create_rejects_duplicate() {
+    // A non-string (Int64) unique property is now enforced on CREATE, not
+    // just string properties.
+    let mut writer = WriterSession::open(store(), paths("w-unique-int-create"))
+        .await
+        .unwrap();
+    write_q(&mut writer, "CREATE (:Account {account_no: 1})").await;
+    writer.flush(int_unique_schema()).await.unwrap();
+
+    // A different value is fine.
+    write_q(&mut writer, "CREATE (:Account {account_no: 2})").await;
+
+    // A duplicate of a committed value is rejected.
+    let plan = lower(&parse("CREATE (:Account {account_no: 1})").unwrap()).unwrap();
+    let err = execute_write(&plan, &mut writer, &Params::new())
+        .await
+        .expect_err("duplicate integer unique value must be rejected");
+    assert!(
+        format!("{err:?}").contains("unique"),
+        "expected a unique-constraint error, got: {err:?}"
+    );
+
+    let snap = writer.snapshot();
+    assert_eq!(snap.scan_label("Account").await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn nonstring_unique_intra_batch_duplicate_rejected() {
+    // The non-string check reads the overlay too: two creates of the same
+    // integer value in one uncommitted statement are caught.
+    let mut writer = WriterSession::open(store(), paths("w-unique-int-batch"))
+        .await
+        .unwrap();
+    write_q(&mut writer, "CREATE (:Account {account_no: 7})").await;
+    writer.flush(int_unique_schema()).await.unwrap();
+
+    let plan =
+        lower(&parse("CREATE (:Account {account_no: 9}), (:Account {account_no: 9})").unwrap())
+            .unwrap();
+    let err = execute_write(&plan, &mut writer, &Params::new())
+        .await
+        .expect_err("duplicate integer value in one batch must be rejected");
+    assert!(
+        format!("{err:?}").contains("unique"),
+        "expected a unique-constraint error, got: {err:?}"
+    );
+
+    // The failed batch was discarded: only the committed seed remains.
+    let snap = writer.snapshot();
+    assert_eq!(snap.scan_label("Account").await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn nonstring_unique_set_rejects_collision_but_allows_self_update() {
+    // SET enforces a non-string unique constraint: moving a node onto another
+    // node's value is rejected, while a self-update or a move to a free value
+    // is allowed.
+    let mut writer = WriterSession::open(store(), paths("w-unique-int-set"))
+        .await
+        .unwrap();
+    write_q(&mut writer, "CREATE (:Account {account_no: 1})").await;
+    write_q(&mut writer, "CREATE (:Account {account_no: 2})").await;
+    writer.flush(int_unique_schema()).await.unwrap();
+
+    // Collision: account 1 -> 2 (held by another node) is rejected.
+    let plan =
+        lower(&parse("MATCH (a:Account {account_no: 1}) SET a.account_no = 2").unwrap()).unwrap();
+    let err = execute_write(&plan, &mut writer, &Params::new())
+        .await
+        .expect_err("SET onto another node's unique value must be rejected");
+    assert!(
+        format!("{err:?}").contains("unique"),
+        "expected a unique-constraint error, got: {err:?}"
+    );
+
+    // Self-update: account 1 -> 1 is allowed (the node's own value).
+    write_q(
+        &mut writer,
+        "MATCH (a:Account {account_no: 1}) SET a.account_no = 1",
+    )
+    .await;
+    // Move to a free value: account 1 -> 3 is allowed.
+    write_q(
+        &mut writer,
+        "MATCH (a:Account {account_no: 1}) SET a.account_no = 3",
+    )
+    .await;
+
+    let snap = writer.snapshot();
+    let rows = snap.scan_label("Account").await.unwrap();
+    assert_eq!(rows.len(), 2, "no node was created or dropped by the SETs");
+}
+
+#[tokio::test]
+async fn expand_above_write_sees_staged_edge_in_one_statement() {
+    // RFC-026 Q1: a traversal (Expand) running directly above a write in the
+    // same statement must see the edge that write just staged. Before the fix
+    // this errored ("write operators require execute_write...") because the
+    // whole Expand-over-CREATE subtree was handed to the read-only walker; now
+    // the write executor stages the input, then expands over the overlay.
+    let mut writer = WriterSession::open(store(), paths("w-expand-above-write"))
+        .await
+        .unwrap();
+    let q = parse(
+        "CREATE (a:Person {name: 'A'})-[:R]->(b:Person {name: 'B'}) \
+         WITH a MATCH (a)-[:R]->(x) RETURN x",
+    )
+    .unwrap();
+    let plan = lower(&q).unwrap();
+    let outcome = execute_write(&plan, &mut writer, &Params::new())
+        .await
+        .unwrap();
+    assert_eq!(outcome.nodes_created, 2);
+    assert_eq!(outcome.edges_created, 1);
+    assert_eq!(
+        outcome.rows.len(),
+        1,
+        "the just-staged edge must be traversed by the following MATCH"
+    );
+    match outcome.rows[0].get("x") {
+        Some(RuntimeValue::Node(n)) => match n.properties.get("name") {
+            Some(RuntimeValue::String(s)) => {
+                assert_eq!(s.as_str(), "B", "x must bind to the created target b")
+            }
+            other => panic!("expected x.name = 'B', got {other:?}"),
+        },
+        other => panic!("expected node x, got {other:?}"),
+    }
+
+    // And it committed: a fresh snapshot sees the edge.
+    let snap = writer.snapshot();
+    let rows = execute(
+        &lower(&parse("MATCH (:Person)-[:R]->(x) RETURN x").unwrap()).unwrap(),
+        &snap,
+        &Params::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 1, "the edge must persist after commit");
+}
